@@ -180,6 +180,14 @@ router.post('/checkin', async (req: Request, res: Response) => {
       orderBy: { createdAt: 'desc' }
     });
 
+    // PMS re-sends "update" payloads for every in-house room every ~5 minutes.
+    // Only wipe guest apps for a genuinely NEW guest; otherwise `pm clear` kills
+    // whatever app (Netflix/YouTube) the current guest is watching.
+    const normalizeName = (n: any) => String(n || '').trim().toLowerCase();
+    const isNewGuest =
+      !activeReservation ||
+      normalizeName(activeReservation.guestFirstName) !== normalizeName(guestName);
+
     if (activeReservation) {
       await prisma.reservation.update({
         where: { id: activeReservation.id },
@@ -210,7 +218,7 @@ router.post('/checkin', async (req: Request, res: Response) => {
         const targetIp = device.ipAddress || null;
 
         // Clear apps before showing new guest name to ensure privacy
-        if (targetIp) {
+        if (targetIp && isNewGuest) {
           try {
             console.log(`[Webhook] New Check-in! Initiating ADB auto-clear for IP: ${targetIp} to ensure clean state.`);
             clearGuestApps(targetIp).then(() => {
@@ -227,9 +235,12 @@ router.post('/checkin', async (req: Request, res: Response) => {
         console.log(`[Webhook] Sent guest_update(checked_in) to device_${targetDeviceId} (Room ${roomNumber})`);
       }
 
-      if (!foundAny) {
+      if (!foundAny && isNewGuest) {
         pendingClearRooms.add(String(roomNumber));
         console.log(`[Webhook Warning] TV for room ${roomNumber} is currently offline. Queued pending auto-clear for when it wakes up.`);
+      }
+      if (!isNewGuest) {
+        console.log(`[Webhook] Room ${roomNumber}: same in-house guest (update), skipped ADB auto-clear.`);
       }
     }
 

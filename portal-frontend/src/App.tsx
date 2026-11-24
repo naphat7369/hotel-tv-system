@@ -692,6 +692,13 @@ function App() {
               <span className="material-symbols-outlined" style={{ fontSize: '1.6vw' }}>close</span>
             </button>
             <div className="flex-1 relative min-h-[65vh] bg-gradient-to-tr from-slate-900 to-slate-800">
+              {selectedItem.bgImage && !selectedItem.bgImage.startsWith('bg-') && (
+                <img
+                  src={selectedItem.bgImage.startsWith('http') ? selectedItem.bgImage : `http://${window.location.hostname}:3000${selectedItem.bgImage}`}
+                  alt={selectedItem.name}
+                  className="absolute inset-0 w-full h-full object-cover"
+                />
+              )}
               <div className="absolute inset-0 bg-gradient-to-tr from-black/70 to-black/30 flex flex-col justify-end p-[3vh_3vw]">
                 <h3 className="font-display-lg text-[3vw] text-white leading-none mb-[1vh]">{selectedItem.name}</h3>
                 <p className="text-white/80 text-[1.2vw]">{selectedItem.subtitle}</p>

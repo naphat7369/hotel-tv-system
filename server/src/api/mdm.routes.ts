@@ -1,9 +1,10 @@
 import { Router, Request, Response } from 'express';
 import os from 'os';
-import { connectedDevices } from '../websocket/socket';
+import { connectedDevices, broadcastDeviceList } from '../websocket/socket';
 import { wakeDeviceById } from '../services/wol.service';
 import { rebootDevice } from '../services/adb.service';
 import { PrismaClient } from '@prisma/client';
+import { normalizeRoomNumbers } from '../services/broadcastTarget.service';
 
 const router = Router();
 const prisma = new PrismaClient();
@@ -53,7 +54,7 @@ router.get('/devices', async (req: Request, res: Response) => {
         wifiSignal: inMemory?.wifiSignal,
         socketId: inMemory?.socketId,
         roomNumber: inMemory?.roomNumber || dbDevice.room?.roomNumber || undefined,
-        deviceName: inMemory?.deviceName
+        deviceName: inMemory?.deviceName || dbDevice.deviceName || undefined
       };
     });
 
@@ -87,17 +88,29 @@ router.post('/devices/:id/command', async (req: Request, res: Response) => {
   if (command === 'screen_on') {
     await wakeDeviceById(id);
   } else if (command === 'set_device_name') {
+    const newName = String(payload?.name || '').trim();
+    if (!newName) {
+      return res.status(400).json({ error: 'Device name is required' });
+    }
     const device = connectedDevices.get(id);
     if (device && device.ipAddress) {
       const { setDeviceName } = require('../services/adb.service');
-      await setDeviceName(device.ipAddress, payload.name);
+      await setDeviceName(device.ipAddress, newName);
       // Save in memory
-      device.deviceName = payload.name;
+      device.deviceName = newName;
       connectedDevices.set(id, device);
-      // Broadcast updated list to CMS
-      const devicesList = Array.from(connectedDevices.values());
-      io.emit('device_status_update', devicesList);
     }
+    // Persist device name in DB so it survives server restarts
+    try {
+      await prisma.device.update({
+        where: { boxSerial: id },
+        data: { deviceName: newName }
+      });
+    } catch (dbErr) {
+      console.error('[MDM Error] Failed to persist device name in DB:', dbErr);
+    }
+    // Broadcast full merged device list to CMS
+    await broadcastDeviceList(io);
   } else if (command === 'set_room_number') {
     const targetRoomNumber = String(payload?.roomNumber || '').trim();
 
@@ -190,14 +203,112 @@ router.post('/devices/:id/command', async (req: Request, res: Response) => {
 router.delete('/devices/:serial', async (req: Request, res: Response) => {
   const { serial } = req.params;
   try {
-    await prisma.device.delete({ where: { boxSerial: serial } });
+    const device = await prisma.device.findUnique({ where: { boxSerial: serial } });
+    if (!device) {
+      return res.status(404).json({ error: `Device ${serial} not found` });
+    }
+    const live = connectedDevices.get(serial);
+    if (live && live.isOnline) {
+      return res.status(409).json({ error: 'Only offline devices can be deleted' });
+    }
+    // Remove dependent records first to avoid foreign key errors
+    await prisma.$transaction([
+      prisma.usageEvent.deleteMany({ where: { deviceId: device.id } }),
+      prisma.deviceCommand.deleteMany({ where: { deviceId: device.id } }),
+      prisma.device.delete({ where: { id: device.id } })
+    ]);
     // Also remove from in-memory map
     connectedDevices.delete(serial);
     console.log(`[MDM] Deleted device ${serial} from DB`);
     res.json({ status: 'success', message: `Device ${serial} deleted` });
   } catch (error) {
     console.error('[MDM] Error deleting device:', error);
-    res.status(404).json({ error: `Device ${serial} not found` });
+    res.status(500).json({ error: `Failed to delete device ${serial}` });
+  }
+});
+
+// ─────────────────────────────────────────────────────────────
+// Room Groups — named sets of rooms used as Broadcast targets
+// ─────────────────────────────────────────────────────────────
+const ROOM_GROUP_HOTEL_ID = '123e4567-e89b-12d3-a456-426614174000';
+
+// List all room groups
+router.get('/room-groups', async (_req: Request, res: Response) => {
+  try {
+    const groups = await prisma.roomGroup.findMany({
+      where: { hotelId: ROOM_GROUP_HOTEL_ID },
+      orderBy: { name: 'asc' }
+    });
+    res.json(groups);
+  } catch (error) {
+    console.error('[MDM] Error fetching room groups:', error);
+    res.status(500).json({ error: 'Failed to fetch room groups' });
+  }
+});
+
+// Create a room group
+router.post('/room-groups', async (req: Request, res: Response) => {
+  const name = String(req.body?.name || '').trim();
+  if (!name) return res.status(400).json({ error: 'Group name is required' });
+  try {
+    const group = await prisma.roomGroup.create({
+      data: {
+        hotelId: ROOM_GROUP_HOTEL_ID,
+        name,
+        description: req.body?.description ? String(req.body.description).trim() : null,
+        color: req.body?.color ? String(req.body.color) : null,
+        roomNumbers: normalizeRoomNumbers(req.body?.roomNumbers)
+      }
+    });
+    res.status(201).json(group);
+  } catch (error: any) {
+    if (error?.code === 'P2002') {
+      return res.status(409).json({ error: `Group "${name}" already exists` });
+    }
+    console.error('[MDM] Error creating room group:', error);
+    res.status(500).json({ error: 'Failed to create room group' });
+  }
+});
+
+// Update a room group (name / description / color / rooms)
+router.put('/room-groups/:id', async (req: Request, res: Response) => {
+  const { id } = req.params;
+  const data: any = {};
+  if (req.body?.name !== undefined) {
+    const name = String(req.body.name).trim();
+    if (!name) return res.status(400).json({ error: 'Group name is required' });
+    data.name = name;
+  }
+  if (req.body?.description !== undefined) data.description = req.body.description ? String(req.body.description).trim() : null;
+  if (req.body?.color !== undefined) data.color = req.body.color ? String(req.body.color) : null;
+  if (req.body?.roomNumbers !== undefined) data.roomNumbers = normalizeRoomNumbers(req.body.roomNumbers);
+  try {
+    const group = await prisma.roomGroup.update({ where: { id }, data });
+    res.json(group);
+  } catch (error: any) {
+    if (error?.code === 'P2025') return res.status(404).json({ error: 'Group not found' });
+    if (error?.code === 'P2002') return res.status(409).json({ error: `Group "${data.name}" already exists` });
+    console.error('[MDM] Error updating room group:', error);
+    res.status(500).json({ error: 'Failed to update room group' });
+  }
+});
+
+// Delete a room group
+router.delete('/room-groups/:id', async (req: Request, res: Response) => {
+  const { id } = req.params;
+  try {
+    const inUse = await prisma.activeBroadcast.count({
+      where: { target: 'group', targetGroupId: id, isActive: true }
+    });
+    if (inUse > 0) {
+      return res.status(409).json({ error: `This group is used by ${inUse} active/scheduled broadcast(s). Stop them first.` });
+    }
+    await prisma.roomGroup.delete({ where: { id } });
+    res.json({ status: 'success' });
+  } catch (error: any) {
+    if (error?.code === 'P2025') return res.status(404).json({ error: 'Group not found' });
+    console.error('[MDM] Error deleting room group:', error);
+    res.status(500).json({ error: 'Failed to delete room group' });
   }
 });
 

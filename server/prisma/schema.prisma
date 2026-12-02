@@ -28,6 +28,7 @@ model Hotel {
   savedMessages   SavedMessage[]
   activeBroadcasts ActiveBroadcast[]
   guestMenuItems  GuestMenuItem[]
+  roomGroups      RoomGroup[]
 
   @@map("hotels")
 }
@@ -54,6 +55,7 @@ model Device {
   hotelId          String          @map("hotel_id") 
   roomId           String?         @map("room_id") 
   boxSerial        String          @unique @map("box_serial") 
+  deviceName       String?         @map("device_name") 
   macAddress       String?         @map("mac_address") 
   ipAddress        String?         @map("ip_address") 
   androidVersion   String?         @map("android_version") 
@@ -286,6 +288,7 @@ model ActiveBroadcast {
   target       String    @default("all")
   targetRoom   String?   @map("target_room")
   targetFloor  Int?      @map("target_floor")
+  targetGroupId String?  @map("target_group_id")
   startTime    DateTime? @map("start_time")
   endTime      DateTime? @map("end_time")
   isActive     Boolean   @default(true) @map("is_active")
@@ -359,3 +362,20 @@ model SystemSetting {
 }
 
 
+
+// Named group of rooms (e.g. "VIP Floor", "Wing A") managed from CMS /mdm.
+// Used as a Target Audience option in /broadcast.
+model RoomGroup {
+  id           String    @id @default(uuid())
+  hotelId      String    @map("hotel_id")
+  name         String
+  description  String?
+  color        String?
+  roomNumbers  String[]  @default([]) @map("room_numbers")
+  createdAt    DateTime  @default(now()) @map("created_at")
+  updatedAt    DateTime  @default(now()) @updatedAt @map("updated_at")
+  hotel        Hotel     @relation(fields: [hotelId], references: [id])
+
+  @@unique([hotelId, name])
+  @@map("room_groups")
+}

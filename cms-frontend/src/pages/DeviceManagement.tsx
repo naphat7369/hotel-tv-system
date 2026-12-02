@@ -1,6 +1,8 @@
 import { useEffect, useState } from 'react';
 import { io } from 'socket.io-client';
 import { ArrowDown, ArrowUp, ArrowUpDown } from 'lucide-react';
+import { RoomGroupManager, fetchRoomGroups, GROUP_COLORS } from '../components/RoomGroupManager';
+import type { RoomGroup } from '../components/RoomGroupManager';
 
 interface Device {
   deviceId: string;
@@ -39,6 +41,19 @@ export const DeviceManagement = () => {
   const [actionLoading, setActionLoading] = useState<string | null>(null);
   const [searchTerm, setSearchTerm] = useState<string>('');
   const [sortConfig, setSortConfig] = useState<SortConfig>({ key: null, direction: 'asc' });
+  const [roomGroups, setRoomGroups] = useState<RoomGroup[]>([]);
+  const [groupFilter, setGroupFilter] = useState<string>('');
+  const [showGroupManager, setShowGroupManager] = useState(false);
+
+  const loadRoomGroups = () => {
+    fetchRoomGroups()
+      .then(setRoomGroups)
+      .catch(err => console.error('Error fetching room groups:', err));
+  };
+
+  useEffect(() => {
+    loadRoomGroups();
+  }, []);
 
   useEffect(() => {
     // Connect to WebSocket server to receive real-time device updates
@@ -87,14 +102,44 @@ export const DeviceManagement = () => {
     }
   };
 
+  const deleteDevice = async (device: Device) => {
+    const label = device.deviceName || (device.roomNumber ? `Room ${device.roomNumber}` : device.deviceId);
+    if (device.isOnline) {
+      alert('Only offline devices can be deleted.');
+      return;
+    }
+    if (!confirm(`Delete device "${label}" (${device.deviceId})? This cannot be undone.`)) return;
+    try {
+      const backendUrl = `http://${window.location.hostname}:3000`;
+      const response = await fetch(`${backendUrl}/api/v1/mdm/devices/${encodeURIComponent(device.deviceId)}`, { method: 'DELETE' });
+      if (response.ok) {
+        setDevices(prev => prev.filter(d => d.deviceId !== device.deviceId));
+      } else {
+        const errorData = await response.json().catch(() => ({}));
+        alert(errorData.error || 'Failed to delete device');
+      }
+    } catch (err) {
+      console.error(err);
+      alert('Network error');
+    }
+  };
+
+  const activeGroup = roomGroups.find(g => g.id === groupFilter) || null;
+  const deviceInGroup = (d: Device, g: RoomGroup) => Boolean(d.roomNumber && g.roomNumbers.includes(d.roomNumber));
+  const groupsForDevice = (d: Device) => (d.roomNumber ? roomGroups.filter(g => g.roomNumbers.includes(d.roomNumber!)) : []);
+  const knownRooms = Array.from(new Set(devices.map(d => (d.roomNumber || '').trim()).filter(r => r && r !== 'Unassigned')));
+
   const handleBulkCommand = async (command: string, labelName: string) => {
-    const onlineDevices = devices.filter(d => d.isOnline);
+    // When a room group filter is active, bulk commands only apply to that group
+    const scope = activeGroup ? devices.filter(d => deviceInGroup(d, activeGroup)) : devices;
+    const onlineDevices = scope.filter(d => d.isOnline);
     if (onlineDevices.length === 0) {
-      alert('No online devices connected to send command.');
+      alert(activeGroup ? `No online devices in group "${activeGroup.name}".` : 'No online devices connected to send command.');
       return;
     }
 
-    if (!confirm(`Are you sure you want to send "${labelName}" to ALL ${onlineDevices.length} online devices?`)) {
+    const scopeLabel = activeGroup ? `group "${activeGroup.name}"` : 'ALL';
+    if (!confirm(`Are you sure you want to send "${labelName}" to ${scopeLabel} — ${onlineDevices.length} online devices?`)) {
       return;
     }
 
@@ -133,6 +178,7 @@ export const DeviceManagement = () => {
 
   // Filter devices based on search term
   const filteredDevices = devices.filter(device => {
+    if (activeGroup && !deviceInGroup(device, activeGroup)) return false;
     if (!searchTerm.trim()) return true;
     const term = searchTerm.toLowerCase().trim();
     return (
@@ -197,6 +243,7 @@ export const DeviceManagement = () => {
   });
 
   const onlineCount = devices.filter(d => d.isOnline).length;
+  const scopedOnlineCount = activeGroup ? devices.filter(d => d.isOnline && deviceInGroup(d, activeGroup)).length : onlineCount;
 
   return (
     <div className="p-8">
@@ -212,18 +259,26 @@ export const DeviceManagement = () => {
         {/* Global Bulk Action Buttons */}
         <div className="flex flex-wrap items-center gap-3">
           <button
-            onClick={() => handleBulkCommand('reload_portal', 'Reload UI Total')}
-            disabled={onlineCount === 0 || actionLoading === 'bulk-reload_portal'}
-            className="px-4 py-2 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white font-medium text-sm shadow-sm disabled:opacity-50 transition-colors flex items-center gap-2"
+            onClick={() => setShowGroupManager(true)}
+            className="px-4 py-2 rounded-lg bg-white hover:bg-gray-50 text-gray-800 font-medium text-sm shadow-sm ring-1 ring-gray-300 transition-colors flex items-center gap-2"
+            title="Create and manage room groups (used by Broadcast Target Audience)"
           >
-            <span>🔄 Reload UI Total</span>
+            <span>🏷️ Room Groups</span>
+            <span className="text-xs bg-gray-100 text-gray-600 rounded-full px-2 py-0.5">{roomGroups.length}</span>
           </button>
           <button
-            onClick={() => handleBulkCommand('clear_cache', 'Clear Cache Total')}
-            disabled={onlineCount === 0 || actionLoading === 'bulk-clear_cache'}
+            onClick={() => handleBulkCommand('reload_portal', activeGroup ? `Reload UI (${activeGroup.name})` : 'Reload UI Total')}
+            disabled={scopedOnlineCount === 0 || actionLoading === 'bulk-reload_portal'}
+            className="px-4 py-2 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white font-medium text-sm shadow-sm disabled:opacity-50 transition-colors flex items-center gap-2"
+          >
+            <span>🔄 {activeGroup ? `Reload UI (${activeGroup.name})` : 'Reload UI Total'}</span>
+          </button>
+          <button
+            onClick={() => handleBulkCommand('clear_cache', activeGroup ? `Clear Cache (${activeGroup.name})` : 'Clear Cache Total')}
+            disabled={scopedOnlineCount === 0 || actionLoading === 'bulk-clear_cache'}
             className="px-4 py-2 rounded-lg bg-amber-600 hover:bg-amber-700 text-white font-medium text-sm shadow-sm disabled:opacity-50 transition-colors flex items-center gap-2"
           >
-            <span>🧹 Clear Cache Total</span>
+            <span>🧹 {activeGroup ? `Clear Cache (${activeGroup.name})` : 'Clear Cache Total'}</span>
           </button>
         </div>
       </div>
@@ -246,6 +301,18 @@ export const DeviceManagement = () => {
             Clear
           </button>
         )}
+        <div className="h-6 w-px bg-gray-200" />
+        <select
+          value={groupFilter}
+          onChange={(e) => setGroupFilter(e.target.value)}
+          className="text-sm border border-gray-300 rounded-lg px-3 py-1.5 bg-white text-gray-800 focus:ring-2 focus:ring-indigo-500 min-w-[180px]"
+          title="Filter by room group"
+        >
+          <option value="">All Groups</option>
+          {roomGroups.map(g => (
+            <option key={g.id} value={g.id}>{g.name} ({g.roomNumbers.length})</option>
+          ))}
+        </select>
       </div>
 
       {/* Device Table */}
@@ -293,7 +360,7 @@ export const DeviceManagement = () => {
             {sortedDevices.length === 0 ? (
               <tr>
                 <td colSpan={4} className="py-8 text-center text-gray-500">
-                  {searchTerm ? `No devices matching "${searchTerm}"` : 'No devices connected yet.'}
+                  {searchTerm ? `No devices matching "${searchTerm}"` : activeGroup ? `No devices in group "${activeGroup.name}"` : 'No devices connected yet.'}
                 </td>
               </tr>
             ) : sortedDevices.map((device) => (
@@ -309,6 +376,21 @@ export const DeviceManagement = () => {
                       <div className="text-xs font-semibold text-blue-600 bg-blue-50 px-2 py-0.5 rounded-full w-fit mt-1">
                         Room: {device.roomNumber || 'Unassigned'}
                       </div>
+                      {groupsForDevice(device).length > 0 && (
+                        <div className="flex flex-wrap gap-1 mt-1">
+                          {groupsForDevice(device).map(g => (
+                            <button
+                              key={g.id}
+                              onClick={() => setGroupFilter(g.id)}
+                              className="text-[10px] font-semibold text-white px-2 py-0.5 rounded-full hover:opacity-80"
+                              style={{ background: g.color || GROUP_COLORS[0] }}
+                              title={`Filter by group ${g.name}`}
+                            >
+                              {g.name}
+                            </button>
+                          ))}
+                        </div>
+                      )}
                       <div className="text-xs text-gray-500 font-normal mt-1">
                         Last Seen: {new Date(device.lastSeen).toLocaleTimeString()}
                       </div>
@@ -413,6 +495,15 @@ export const DeviceManagement = () => {
                     >
                       🔌 Reboot
                     </button>
+
+                    <button 
+                      onClick={() => deleteDevice(device)}
+                      disabled={device.isOnline}
+                      className="px-3 py-1.5 rounded-md bg-red-600 text-white hover:bg-red-700 font-medium text-xs disabled:opacity-50 disabled:cursor-not-allowed transition-colors"
+                      title={device.isOnline ? "Cannot delete an online device" : "Delete Device"}
+                    >
+                      🗑️ Delete
+                    </button>
                   </div>
                 </td>
               </tr>
@@ -420,6 +511,15 @@ export const DeviceManagement = () => {
           </tbody>
         </table>
       </div>
+
+      {showGroupManager && (
+        <RoomGroupManager
+          groups={roomGroups}
+          knownRooms={knownRooms}
+          onClose={() => setShowGroupManager(false)}
+          onChanged={loadRoomGroups}
+        />
+      )}
     </div>
   );
 };

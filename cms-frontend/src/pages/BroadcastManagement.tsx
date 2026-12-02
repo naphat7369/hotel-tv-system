@@ -1,4 +1,7 @@
 import { useState, useEffect } from 'react';
+import { Link } from 'react-router-dom';
+import { fetchRoomGroups, GROUP_COLORS } from '../components/RoomGroupManager';
+import type { RoomGroup } from '../components/RoomGroupManager';
 
 const DEFAULT_MARQUEE_TEXT = 'WELCOME TO S31 SUKHUMVIT HOTEL. EXPERIENCE UNPARALLELED LUXURY AND WORLD-CLASS SERVICE IN THE HEART OF BANGKOK.';
 
@@ -16,6 +19,7 @@ interface ActiveBroadcast {
   target: string;
   targetRoom: string | null;
   targetFloor: number | null;
+  targetGroupId?: string | null;
   startTime: string | null;
   endTime: string | null;
   isActive: boolean;
@@ -31,6 +35,8 @@ export const BroadcastManagement = () => {
   const [target, setTarget] = useState('all');
   const [targetFloor, setTargetFloor] = useState('1');
   const [targetRoom, setTargetRoom] = useState('');
+  const [targetGroupId, setTargetGroupId] = useState('');
+  const [roomGroups, setRoomGroups] = useState<RoomGroup[]>([]);
   const [startTime, setStartTime] = useState('');
   const [endTime, setEndTime] = useState('');
   
@@ -43,7 +49,22 @@ export const BroadcastManagement = () => {
   useEffect(() => {
     fetchSavedMessages();
     fetchActiveBroadcasts();
+    fetchRoomGroups()
+      .then(setRoomGroups)
+      .catch(err => console.error('Failed to fetch room groups', err));
   }, []);
+
+  const selectedGroup = roomGroups.find(g => g.id === targetGroupId) || null;
+
+  const describeTarget = (b: ActiveBroadcast) => {
+    if (b.target === 'floor') return `ชั้น ${b.targetFloor}`;
+    if (b.target === 'room') return `ห้อง ${b.targetRoom}`;
+    if (b.target === 'group') {
+      const g = roomGroups.find(x => x.id === b.targetGroupId);
+      return g ? `กลุ่ม: ${g.name}` : 'กลุ่ม (ถูกลบแล้ว)';
+    }
+    return 'ทุกห้อง';
+  };
 
   const fetchSavedMessages = async () => {
     try {
@@ -110,6 +131,14 @@ export const BroadcastManagement = () => {
       alert('Please enter a message');
       return;
     }
+    if (target === 'group' && !targetGroupId) {
+      alert('กรุณาเลือกกลุ่มห้อง (Please select a room group)');
+      return;
+    }
+    if (target === 'room' && !targetRoom.trim()) {
+      alert('กรุณาระบุหมายเลขห้อง (Please enter room number)');
+      return;
+    }
 
     setLoading(true);
     const backendUrl = `http://${window.location.hostname}:3000`;
@@ -134,6 +163,7 @@ export const BroadcastManagement = () => {
           target,
           targetRoom: target === 'room' ? targetRoom : null,
           targetFloor: target === 'floor' ? targetFloor : null,
+          targetGroupId: target === 'group' ? targetGroupId : null,
           startTime: startTime || null,
           endTime: endTime || null
         })
@@ -146,7 +176,8 @@ export const BroadcastManagement = () => {
         fetchActiveBroadcasts();
         setActiveTab('schedules');
       } else {
-        alert('Failed to send broadcast');
+        const err = await res.json().catch(() => ({}));
+        alert(err.error || 'Failed to send broadcast');
       }
     } catch (err) {
       console.error(err);
@@ -287,7 +318,7 @@ export const BroadcastManagement = () => {
               {/* Target Selection */}
               <div>
                 <label className="block text-sm font-semibold text-slate-700 dark:text-slate-300 mb-3">กลุ่มเป้าหมาย (Target Audience)</label>
-                <div className="flex gap-4">
+                <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
                   <label className={`flex-1 bg-slate-50 dark:bg-slate-900 border rounded-xl p-3 flex items-center gap-3 cursor-pointer hover:border-blue-500 transition-colors ${target === 'all' ? 'border-blue-500 bg-blue-50/50 dark:bg-blue-900/20' : 'border-slate-300 dark:border-slate-600'}`}>
                     <input type="radio" name="target" value="all" checked={target === 'all'} onChange={() => setTarget('all')} className="w-4 h-4 text-blue-600 bg-white dark:bg-slate-800 border-slate-300 dark:border-slate-600 focus:ring-blue-500" /> 
                     <span className="text-sm font-medium text-slate-700 dark:text-slate-200">ทุกห้อง</span>
@@ -299,6 +330,10 @@ export const BroadcastManagement = () => {
                   <label className={`flex-1 bg-slate-50 dark:bg-slate-900 border rounded-xl p-3 flex items-center gap-3 cursor-pointer hover:border-blue-500 transition-colors ${target === 'room' ? 'border-blue-500 bg-blue-50/50 dark:bg-blue-900/20' : 'border-slate-300 dark:border-slate-600'}`}>
                     <input type="radio" name="target" value="room" checked={target === 'room'} onChange={() => setTarget('room')} className="w-4 h-4 text-blue-600 bg-white dark:bg-slate-800 border-slate-300 dark:border-slate-600 focus:ring-blue-500" /> 
                     <span className="text-sm font-medium text-slate-700 dark:text-slate-200">ระบุห้อง</span>
+                  </label>
+                  <label className={`flex-1 bg-slate-50 dark:bg-slate-900 border rounded-xl p-3 flex items-center gap-3 cursor-pointer hover:border-blue-500 transition-colors ${target === 'group' ? 'border-blue-500 bg-blue-50/50 dark:bg-blue-900/20' : 'border-slate-300 dark:border-slate-600'}`}>
+                    <input type="radio" name="target" value="group" checked={target === 'group'} onChange={() => setTarget('group')} className="w-4 h-4 text-blue-600 bg-white dark:bg-slate-800 border-slate-300 dark:border-slate-600 focus:ring-blue-500" /> 
+                    <span className="text-sm font-medium text-slate-700 dark:text-slate-200">กลุ่มห้อง</span>
                   </label>
                 </div>
 
@@ -320,6 +355,42 @@ export const BroadcastManagement = () => {
                       placeholder="เช่น 101, 102" 
                       className="w-full sm:w-1/2 bg-slate-50 dark:bg-slate-900 border border-slate-300 dark:border-slate-600 text-slate-900 dark:text-slate-100 rounded-lg p-2.5 text-sm transition-colors duration-300"
                     />
+                  </div>
+                )}
+                {target === 'group' && (
+                  <div className="mt-3 space-y-2">
+                    {roomGroups.length === 0 ? (
+                      <div className="text-sm text-slate-600 dark:text-slate-300 bg-amber-50 dark:bg-amber-900/20 border border-amber-200 dark:border-amber-700/40 rounded-lg p-3">
+                        ยังไม่มีกลุ่มห้อง — สร้างได้ที่หน้า{' '}
+                        <Link to="/mdm" className="text-blue-600 dark:text-blue-400 font-semibold underline">Device Management (MDM) → Room Groups</Link>
+                      </div>
+                    ) : (
+                      <>
+                        <div className="flex items-center gap-2">
+                          <select
+                            value={targetGroupId}
+                            onChange={(e) => setTargetGroupId(e.target.value)}
+                            className="w-full sm:w-1/2 bg-slate-50 dark:bg-slate-900 border border-slate-300 dark:border-slate-600 text-slate-900 dark:text-slate-100 rounded-lg p-2.5 text-sm transition-colors duration-300"
+                          >
+                            <option value="">-- เลือกกลุ่มห้อง --</option>
+                            {roomGroups.map(g => (
+                              <option key={g.id} value={g.id}>{g.name} ({g.roomNumbers.length} ห้อง)</option>
+                            ))}
+                          </select>
+                          <Link to="/mdm" className="text-xs text-blue-600 dark:text-blue-400 hover:underline whitespace-nowrap">จัดการกลุ่ม</Link>
+                        </div>
+                        {selectedGroup && (
+                          <div className="text-xs text-slate-600 dark:text-slate-300 bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-lg p-2.5">
+                            <div className="flex items-center gap-2 mb-1">
+                              <span className="w-2.5 h-2.5 rounded-full" style={{ background: selectedGroup.color || GROUP_COLORS[0] }} />
+                              <span className="font-semibold">{selectedGroup.name}</span>
+                              {selectedGroup.description && <span className="text-slate-400">— {selectedGroup.description}</span>}
+                            </div>
+                            <div className="font-mono text-[11px] text-slate-500 dark:text-slate-400 break-words">{selectedGroup.roomNumbers.join(', ')}</div>
+                          </div>
+                        )}
+                      </>
+                    )}
                   </div>
                 )}
               </div>
@@ -432,6 +503,7 @@ export const BroadcastManagement = () => {
                 <tr>
                   <th scope="col" className="px-4 py-3 text-left text-xs font-semibold text-slate-500 dark:text-slate-400 uppercase tracking-wider">Status</th>
                   <th scope="col" className="px-4 py-3 text-left text-xs font-semibold text-slate-500 dark:text-slate-400 uppercase tracking-wider">Type</th>
+                  <th scope="col" className="px-4 py-3 text-left text-xs font-semibold text-slate-500 dark:text-slate-400 uppercase tracking-wider">Target</th>
                   <th scope="col" className="px-4 py-3 text-left text-xs font-semibold text-slate-500 dark:text-slate-400 uppercase tracking-wider">Message</th>
                   <th scope="col" className="px-4 py-3 text-left text-xs font-semibold text-slate-500 dark:text-slate-400 uppercase tracking-wider">Schedule Time</th>
                   <th scope="col" className="px-4 py-3 text-right text-xs font-semibold text-slate-500 dark:text-slate-400 uppercase tracking-wider">Action</th>
@@ -440,7 +512,7 @@ export const BroadcastManagement = () => {
               <tbody className="bg-white dark:bg-slate-800 divide-y divide-slate-200 dark:divide-slate-700">
                 {activeBroadcasts.length === 0 ? (
                   <tr>
-                    <td colSpan={5} className="px-4 py-8 text-center text-sm text-slate-500 dark:text-slate-400">
+                    <td colSpan={6} className="px-4 py-8 text-center text-sm text-slate-500 dark:text-slate-400">
                       ไม่มีรายการออกอากาศ (No active broadcasts)
                     </td>
                   </tr>
@@ -467,6 +539,9 @@ export const BroadcastManagement = () => {
                         <span className={`px-2.5 py-1 rounded text-xs font-semibold border ${b.type === 'alert' ? 'bg-red-50 dark:bg-red-900/30 text-red-700 dark:text-red-400 border-red-200 dark:border-red-800' : 'bg-slate-100 dark:bg-slate-700 text-slate-700 dark:text-slate-300 border-slate-200 dark:border-slate-600'}`}>
                           {b.type === 'alert' ? 'Alert Modal' : (b.type === 'custom' ? 'Custom' : 'Default')}
                         </span>
+                      </td>
+                      <td className="px-4 py-4 text-xs text-slate-700 dark:text-slate-300 whitespace-nowrap">
+                        {describeTarget(b)}
                       </td>
                       <td className="px-4 py-4 text-sm text-slate-800 dark:text-slate-200 max-w-sm truncate" title={b.message}>
                         {b.message}

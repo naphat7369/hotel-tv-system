@@ -7,6 +7,7 @@ import { addUsageEventToStream } from '../lib/redis';
 import { normalizeEvent } from '../lib/analytics-normalizer';
 import { logDeviceEvent } from '../services/device-log.service';
 import { IncidentService } from '../services/incident.service';
+import { sendActiveBroadcastsToDevice } from '../services/broadcastTarget.service';
 
 const prisma = new PrismaClient();
 const MOCK_HOTEL_ID = '123e4567-e89b-12d3-a456-426614174000';
@@ -37,7 +38,7 @@ export interface DeviceStatus {
 export const connectedDevices = new Map<string, DeviceStatus>();
 
 // Function to update the CMS about device status changes
-const broadcastDeviceList = async (io: Server) => {
+export const broadcastDeviceList = async (io: Server) => {
   try {
     const dbDevices = await prisma.device.findMany({
       include: { room: true },
@@ -54,7 +55,7 @@ const broadcastDeviceList = async (io: Server) => {
         wifiSignal: inMemory?.wifiSignal,
         socketId: inMemory?.socketId,
         roomNumber: inMemory?.roomNumber || dbDevice.room?.roomNumber || undefined,
-        deviceName: inMemory?.deviceName
+        deviceName: inMemory?.deviceName || dbDevice.deviceName || undefined
       };
     });
     io.emit('device_status_update', devicesList);
@@ -219,10 +220,11 @@ export const initWebSocket = (server: HttpServer) => {
 
         const resolvedIp = existingDevice.ipAddress || existingDbDevice?.ipAddress || undefined;
         const resolvedMac = existingDevice.macAddress || existingDbDevice?.macAddress || undefined;
+        const resolvedDeviceName = existingDevice.deviceName || existingDbDevice?.deviceName || undefined;
 
         console.log(`[WebSocket] Device registered: ${deviceId} (Room: ${roomNumber})`);
 
-        // Update store while preserving existing properties like ipAddress and recovered roomNumber
+        // Update store while preserving existing properties like ipAddress, deviceName and recovered roomNumber
         connectedDevices.set(deviceId, {
           ...existingDevice,
           deviceId,
@@ -231,7 +233,8 @@ export const initWebSocket = (server: HttpServer) => {
           socketId: socket.id,
           roomNumber,
           ipAddress: resolvedIp,
-          macAddress: resolvedMac
+          macAddress: resolvedMac,
+          deviceName: resolvedDeviceName
         });
 
         const dbDevice = await prisma.device.upsert({
@@ -318,37 +321,9 @@ export const initWebSocket = (server: HttpServer) => {
         }).catch(err => console.error('[WebSocket] Error fetching room:', err));
       }
 
-      // Fetch currently active broadcasts and send to newly connected device
-      prisma.activeBroadcast.findFirst({
-        where: {
-          hotelId: MOCK_HOTEL_ID,
-          isActive: true,
-          OR: [
-            { startTime: null },
-            { startTime: { lte: new Date() } }
-          ],
-          AND: [
-            { OR: [{ endTime: null }, { endTime: { gt: new Date() } }] }
-          ]
-        },
-        orderBy: { createdAt: 'desc' }
-      }).then((activeBroadcast) => {
-        if (activeBroadcast) {
-           const eventName = activeBroadcast.type === 'alert' ? 'show_modal' : 'show_marquee';
-           // Check targeting
-           let shouldSend = true;
-           if (activeBroadcast.target === 'room' && activeBroadcast.targetRoom !== String(roomNumber)) {
-             shouldSend = false;
-           }
-           if (shouldSend) {
-             socket.emit(eventName, {
-               id: activeBroadcast.id,
-               message: activeBroadcast.message,
-               type: activeBroadcast.type
-             });
-           }
-        }
-      }).catch(err => console.error('[WebSocket] Error fetching active broadcast:', err));
+      // Send currently running broadcasts that target this TV (all / floor / room / group)
+      sendActiveBroadcastsToDevice(socket, prisma, MOCK_HOTEL_ID, deviceId)
+        .catch(err => console.error('[WebSocket] Error fetching active broadcast:', err));
     });
 
 

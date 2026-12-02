@@ -62,7 +62,7 @@ router.get('/overview', async (req: Request, res: Response) => {
         ipAddress: inMemory?.ipAddress || dbDevice.ipAddress || undefined,
         wifiSignal: inMemory?.wifiSignal,
         lastSeen: inMemory?.lastSeen || (dbDevice.lastSeen ? dbDevice.lastSeen.toISOString() : ''),
-        deviceName: inMemory?.deviceName
+        deviceName: inMemory?.deviceName || dbDevice.deviceName || undefined
       };
     });
 

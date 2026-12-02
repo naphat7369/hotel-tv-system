@@ -1,5 +1,7 @@
 import { Router, Request, Response } from 'express';
 import { PrismaClient } from '@prisma/client';
+import { emitBroadcastShow, handleBroadcastStopped } from '../services/broadcastTarget.service';
+import { markBroadcastShown, forgetBroadcastShown } from '../services/broadcast.cron';
 
 const prisma = new PrismaClient();
 const router = Router();
@@ -90,44 +92,17 @@ router.delete('/active/:id', async (req: Request, res: Response) => {
     // Delete it
     await (prisma as any).activeBroadcast.delete({ where: { id } });
     
-    // Tell TVs to hide this broadcast or show another active one
+    // Hide it on its target TVs only (if it was on screen), and restore the
+    // newest still-running marquee on those TVs.
     const io = req.app.get('io');
-    if (io) {
-      if (broadcast.type === 'alert') {
-        io.emit('hide_modal', { id });
-      }
-      
-      const now = new Date();
-      // Check if there are any other active broadcasts
-      const nextActive = await (prisma as any).activeBroadcast.findFirst({
-        where: {
-          hotelId: MOCK_HOTEL_ID,
-          isActive: true,
-          OR: [
-            { startTime: null },
-            { startTime: { lte: now } }
-          ],
-          AND: [
-            { OR: [{ endTime: null }, { endTime: { gt: now } }] }
-          ]
-        },
-        orderBy: { createdAt: 'desc' }
-      });
-
-      if (nextActive) {
-        // If another broadcast is active, show it
-        const eventName = nextActive.type === 'alert' ? 'show_modal' : 'show_marquee';
-        io.emit(eventName, {
-          id: nextActive.id,
-          message: nextActive.message,
-          type: nextActive.type,
-          targetDeviceIds: null // assuming global for fallback simplicity
-        });
-      } else {
-        // Hide all (will restore default on client)
-        io.emit('hide_broadcast', { id });
-      }
+    const now = new Date();
+    const wasRunning = broadcast.isActive
+      && (!broadcast.startTime || new Date(broadcast.startTime) <= now)
+      && (!broadcast.endTime || new Date(broadcast.endTime) > now);
+    if (io && wasRunning) {
+      await handleBroadcastStopped(io, prisma, MOCK_HOTEL_ID, broadcast);
     }
+    forgetBroadcastShown(id);
 
     res.status(200).json({ success: true });
   } catch (error) {
@@ -140,10 +115,27 @@ router.delete('/active/:id', async (req: Request, res: Response) => {
 // Send or Schedule a broadcast message
 router.post('/send', async (req: Request, res: Response) => {
   try {
-    const { type, speed, message, target, targetRoom, targetFloor, startTime, endTime } = req.body;
+    const { type, speed, message, target, targetRoom, targetFloor, targetGroupId, startTime, endTime } = req.body;
     
     if (!message) {
       return res.status(400).json({ error: 'Message content is required' });
+    }
+
+    if (target === 'room' && !String(targetRoom || '').trim()) {
+      return res.status(400).json({ error: 'Please specify at least one room' });
+    }
+
+    if (target === 'group') {
+      if (!targetGroupId) {
+        return res.status(400).json({ error: 'Please select a room group' });
+      }
+      const group = await prisma.roomGroup.findUnique({ where: { id: targetGroupId } });
+      if (!group) {
+        return res.status(404).json({ error: 'Room group not found' });
+      }
+      if (group.roomNumbers.length === 0) {
+        return res.status(400).json({ error: `Room group "${group.name}" has no rooms` });
+      }
     }
 
     // Save to ActiveBroadcast
@@ -155,37 +147,13 @@ router.post('/send', async (req: Request, res: Response) => {
         target: target || 'all',
         targetRoom: target === 'room' ? targetRoom : null,
         targetFloor: target === 'floor' ? parseInt(targetFloor) : null,
+        targetGroupId: target === 'group' ? targetGroupId : null,
         startTime: startTime ? new Date(startTime) : null,
         endTime: endTime ? new Date(endTime) : null,
         isActive: true
       }
     });
 
-    // Determine target filter
-    let targetCriteria: any = {};
-    if (target === 'room' && targetRoom) {
-      targetCriteria = { roomNumber: targetRoom };
-    } else if (target === 'floor' && targetFloor) {
-      targetCriteria = { floor: parseInt(targetFloor) };
-    }
-
-    // Find the relevant devices
-    const devices = await prisma.device.findMany({
-      where: {
-        hotelId: MOCK_HOTEL_ID,
-        ...(target !== 'all' ? {
-          room: {
-            ...targetCriteria
-          }
-        } : {})
-      },
-      include: {
-        room: true
-      }
-    });
-
-    const deviceIds = devices.map(d => d.id);
-    
     // Check if it should be broadcasted immediately
     const now = new Date();
     const start = activeBroadcast.startTime ? new Date(activeBroadcast.startTime) : null;
@@ -194,23 +162,19 @@ router.post('/send', async (req: Request, res: Response) => {
     const shouldStartNow = !start || start <= now;
     const isNotEnded = !end || end > now;
 
+    let targetedDevices: number | null = null;
     if (shouldStartNow && isNotEnded) {
-      // Broadcast using Socket.IO
+      // Deliver via Socket.IO to the target TVs only
       const io = req.app.get('io');
       if (io) {
-        const eventName = type === 'alert' ? 'show_modal' : 'show_marquee';
-        io.emit(eventName, {
-          id: activeBroadcast.id,
-          message,
-          type,
-          speed,
-          targetDeviceIds: target === 'all' ? null : deviceIds
-        });
+        targetedDevices = await emitBroadcastShow(io, prisma, MOCK_HOTEL_ID, activeBroadcast, speed);
+        markBroadcastShown(activeBroadcast.id); // prevent the cron from re-sending it
       }
     }
     
     res.status(200).json({ 
       success: true, 
+      targetedDevices, 
       message: shouldStartNow && isNotEnded ? 'Broadcast sent' : 'Broadcast scheduled', 
       broadcast: activeBroadcast
     });
